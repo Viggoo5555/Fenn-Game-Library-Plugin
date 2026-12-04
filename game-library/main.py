@@ -81,8 +81,14 @@ form_hours0 = ""  # what it said when the page opened (to see if you changed it)
 gen = 0           # changes whenever the boxes should be filled again
 armed = 0         # when Remove was clicked once (it asks twice)
 notice = ""
-PAGE = 30         # games drawn at a time: the list is in pages, so it never gets heavier
-page_no = 0       # which page (0 is the first)
+FIRST = 30        # games drawn at the start
+NEW = 30          # Show more draws this many new games...
+KEEP = 12         # ...and keeps only the last 12 it had (the rest above are not drawn: a blank block of the same height)
+ALIGN = 6         # the window always starts at a multiple of this, so it starts on a whole row of 2 or 3 cards
+win_start = 0     # the first game drawn
+win_end = FIRST   # one past the last game drawn
+ROW_H = 74        # a row in the list: its card (68) and the gap to the next (6), see game_row()
+CARD_TEXT_H = 36  # the name and status in a grid card, see game_card()
 last_scan = 0     # when the game files were last read with the page open
 page_w = 640
 page_sent = False
@@ -1197,7 +1203,7 @@ def prefetch(games=None):
     downloaded): by default the first two pages, and while you browse, the next
     page. Only files are fetched; nothing is drawn until you're on that page."""
     if games is None:
-        games = all_games()[:PAGE * 2]
+        games = all_games()[:FIRST + NEW]
     for g in games:
         try:
             cover_for(g)
@@ -1297,6 +1303,18 @@ def color_button(id, label, glyph_name, fill, tooltip, progress=None, track=None
     return fenn.canvas(h, shapes, width=w, id=id, tooltip=tooltip)
 
 
+def wide_button(id, label, glyph_name, tooltip):
+    """Show more / Show earlier: just an icon and text, no background, centered in
+    the middle of the list (a canvas as wide as the list, with the text drawn in its center)."""
+    w, h = max(240, page_w - 40), 34
+    ink = "#B4B9C2" if app.dark else "#4B5260"
+    text_w = 7.6 * len(label)
+    start = w / 2 - (22 + text_w) / 2  # icon and text together, centered
+    shapes = [fenn.glyph(start + 8, h / 2, glyph_name, size=16, color=ink, fill=True),
+              fenn.label(start + 22, h / 2, label, size=14, color=ink, anchor="start", bold=True)]
+    return fenn.canvas(h, shapes, width=w, id=id, tooltip=tooltip)
+
+
 def play_button(g, state, pct, labeled):
     """One button, always the same size: Play in Fenn's accent color, a red Stop
     while the game runs, an orange Update when it needs one, and while it
@@ -1317,8 +1335,13 @@ def game_card(g, w, hidden_tab=False):
         buttons = [color_button("unhide:" + g["id"], "Show", "eye", neutral(), "Show")]
     else:
         buttons = [play_button(g, state, pct, True), fenn.spacer(), edit_button(g)]
-    return fenn.card([picture(g, w), fenn.text(short(g["name"], w), bold=True), status_line(g, state, pct),
+    return fenn.card([picture(g, w), text_block(g, state, pct, w, CARD_TEXT_H),
                       fenn.row(buttons, gap=4, align="center")], padding=8, gap=4)
+
+
+def card_height(w):
+    """The height of a grid card: padding 8 + 8, the picture, the text, a row of buttons (26) and two gaps of 4."""
+    return 16 + int(w * 215 / 460) + CARD_TEXT_H + BTN_H + 8
 
 
 def game_row(g, hidden_tab=False):
@@ -1341,19 +1364,8 @@ def sort_label():
     return [s[1] for s in SORTS if s[0] == sort_mode][0]
 
 
-def pager(page, pages, shown, games):
-    """Which page you're on, with Previous and Next in a quiet gray (left out where there's nowhere to go)."""
-    buttons = []
-    if page > 0:
-        buttons.append(color_button("prev", "Previous", "caret-left", neutral(), "Previous page"))
-    if page < pages - 1:
-        buttons.append(color_button("next", "Next", "caret-right", neutral(), "Next page"))
-    return fenn.row([fenn.text("Page %d of %d" % (page + 1, pages), bold=True),
-                     fenn.spacer()] + buttons, gap=8, align="center")
-
-
 def list_view():
-    global page_no
+    global win_start
     q = search.strip().lower()
     games = all_games()
     if tab == 4:
@@ -1364,16 +1376,21 @@ def list_view():
             games = [g for g in games if g["kind"] == TAB_KIND[tab]]
     games = [g for g in games if q in g["name"].lower()]
     total = sum(seconds_played(g) for g in games)
-    pages = max(1, -(-len(games) // PAGE))
-    page = page_no = min(page_no, pages - 1)  # (so Next past the last page can't pile up)
-    shown = games[page * PAGE:(page + 1) * PAGE]
-    prefetch(games[(page + 1) * PAGE:(page + 2) * PAGE])  # the next page's pictures, so they're ready
+    win_start = start = max(0, min(win_start, max(0, len(games) - 1))) // ALIGN * ALIGN
+    end = min(max(win_end, start + KEEP), len(games))
+    if len(games) - end < ALIGN:  # a few left over: they go in this window
+        end = len(games)
+    shown = games[start:end]
+    after = len(games) - end
+    prefetch(games[end:end + NEW])  # the pictures of the next ones, so they're ready when you press Show more
 
+    cols, w = grid_size()
     if shown and mode == "grid":
-        cols, w = grid_size()
         body = [fenn.grid(cols, [game_card(g, w, tab == 4) for g in shown], gap=8)]
+        above = start // cols * (card_height(w) + 8)  # the height of the rows before this window
     else:
         body = [game_row(g, tab == 4) for g in shown]
+        above = start * ROW_H
     if not shown:
         if q:
             line = "No games match that."
@@ -1391,8 +1408,14 @@ def list_view():
             line = "No games here yet. Drop a game's .exe or shortcut here, or press + to add one."
         body = [fenn.text(line, color="dim", wrap=True)]
     else:
-        if pages > 1:
-            body.append(pager(page, pages, shown, games))
+        if start > 0:
+            # The games before this window aren't drawn but still take up their room (a blank block),
+            # so the list doesn't move when the window does and Fenn keeps your scroll position.
+            # The button sits right above the first game; 46 = its height (34) and the two gaps of 6.
+            body[0:0] = [fenn.canvas(max(1, above - 46), [], width=max(240, page_w - 40)),
+                         wide_button("earlier", "Show earlier", "caret-up", "Show the games before these")]
+        if after > 0:  # the end of the list: older games are below
+            body.append(wide_button("more", "Show more", "caret-down", "Show more games"))
         if tab in (0, 3):
             body.append(fenn.text("Drop a game's .exe or shortcut here to add it.", size="small", color="faint"))
 
@@ -1403,7 +1426,8 @@ def list_view():
                              size="small", color="dim", wrap=True))
     if notice:
         top.append(fenn.text(notice, size="small", color="orange", wrap=True))
-    return fenn.column(top + [fenn.column(body, gap=6, scroll=True, id="games%d%s%s%d" % (tab, mode, sort_mode, page))], gap=8)
+    # the same id while the window moves, so Fenn keeps the scroll position
+    return fenn.column(top + [fenn.column(body, gap=6, scroll=True, id="games%d%s%s" % (tab, mode, sort_mode))], gap=8)
 
 
 def search_section():
@@ -1515,13 +1539,13 @@ def draw():
 
 @app.on_message("event")
 def on_event(msg):
-    global search, tab, view, notice, armed, form_name, form_hours, q_text, q_open, mode, sort_mode, page_no
+    global search, tab, view, notice, armed, form_name, form_hours, q_text, q_open, mode, sort_mode, win_start, win_end
     eid, kind, value = msg.get("id", ""), msg.get("kind"), msg.get("value")
     action, _, rest = eid.partition(":")
     if eid == "search":
-        search, page_no = str(value or ""), 0
+        search, win_start, win_end = str(value or ""), 0, FIRST
     elif eid == "tab":
-        tab, page_no = int(value["index"]), 0
+        tab, win_start, win_end = int(value["index"]), 0, FIRST
     elif eid.startswith("name"):
         form_name = str(value or "")
         if kind != "submit":
@@ -1585,16 +1609,16 @@ def on_event(msg):
         elif eid == "add":
             pick_file("game")
         elif eid == "mode":
-            mode, page_no = ("list" if mode == "grid" else "grid"), 0
+            mode, win_start, win_end = ("list" if mode == "grid" else "grid"), 0, FIRST
             save()
         elif eid == "sort":
             names = [s[0] for s in SORTS]
-            sort_mode, page_no = names[(names.index(sort_mode) + 1) % len(names)], 0
+            sort_mode, win_start, win_end = names[(names.index(sort_mode) + 1) % len(names)], 0, FIRST
             save()
-        elif eid == "next":
-            page_no += 1
-        elif eid == "prev":
-            page_no = max(0, page_no - 1)
+        elif eid == "more":  # keep the last 12 games, draw the next 30
+            win_start, win_end = max(0, win_end - KEEP) // ALIGN * ALIGN, win_end + NEW
+        elif eid == "earlier":  # keep the first 12, draw the 30 before them
+            win_start, win_end = max(0, win_start - NEW) // ALIGN * ALIGN, win_start + KEEP
         elif eid == "update_all":
             update_all()
         elif eid == "back":
@@ -1718,11 +1742,25 @@ def tick():
         draw()
 
 
-if __name__ == "__main__":
+def initial_load():
+    """The first look at Steam's and Epic's files, a few seconds after the plugin
+    started, so that it doesn't compete with Fenn itself while Fenn is starting up."""
     scan_steam()
     scan_epic()
     prefetch()
     resolve_targets()
-    app.every(5, tick)
+    app._inbox.put({"type": "loaded"})
+
+
+@app.on_message("loaded")
+def on_loaded(_):
     draw()
+
+
+if __name__ == "__main__":
+    app.every(5, tick)
+    draw()  # the tile needs none of the scanning
+    starter = threading.Timer(8, initial_load)  # (opening the page scans right away, with no wait)
+    starter.daemon = True
+    starter.start()
     app.run()
